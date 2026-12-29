@@ -1,0 +1,68 @@
+name: DevSecOps Guarded Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devsecops-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  security-and-supply-chain:
+    name: Test, Audit & SBOM Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install app and run unit tests
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt
+          .venv/bin/python -m unittest discover -v
+          .venv/bin/python -m pip freeze > resolved-dependencies.txt
+
+      - name: Install security and SBOM tools
+        run: |
+          python -m venv .tools
+          .tools/bin/python -m pip install bandit pip-audit cyclonedx-bom checkov
+
+      - name: SAST Scan (Bandit)
+        run: .tools/bin/bandit -r app.py policy_auditor.py
+
+      - name: Generate CycloneDX SBOM
+        run: .tools/bin/cyclonedx-py environment .venv --output-format JSON --output-file sbom.cdx.json
+
+      - name: Audit Dependencies (pip-audit)
+        run: .tools/bin/pip-audit -r resolved-dependencies.txt
+
+      - name: IaC & Kubernetes Policy Gate (Checkov)
+        run: .tools/bin/checkov -d infra/ --quiet
+
+      - name: Upload SBOM Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-cyclonedx-sbom
+          path: sbom.cdx.json
+          if-no-files-found: error
+
+      - name: Safe PR Title Logging
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: printf 'Reviewing Pull Request: %s\n' "$PR_TITLE"
